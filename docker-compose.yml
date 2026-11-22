@@ -1,0 +1,143 @@
+# =============================================================================
+# 三系统一键编排（Java 业务系统 + 两个 FastAPI + MySQL/Redis/pgvector）
+#
+# 目录约定：本文件位于 LogisticsAgent/
+#   - 项目1 SupplyChain  在 ../SupplyChain
+#   - 项目2 RAG-KB      在 ../RAG-KnowledgeBase
+#
+# 容器间互通用"服务名"作 hostname（不是 localhost）；端口映射左=宿主机、右=容器内。
+#
+# 启动前置（避免端口冲突）：
+#   1. 停掉本机直接运行的项目2(8000)、项目3(8010) 进程；
+#   2. 停掉旧的独立容器（rag-postgres / supply-redis），交给本 compose 统一管理；
+#   3. 确保 Docker 出网正常（能拉基础镜像、容器内可访问 PyPI / Maven 仓库）。
+#
+# 数据持久化：MySQL / 两个 Redis / pgvector 均用具名卷，重建容器不丢数据。
+# 注意：现有 rag-postgres 匿名卷里的知识库数据不会自动迁移到新卷，首次 compose
+#       启动后需在项目2 重新上传知识库文档（或先做卷数据迁移）。
+# =============================================================================
+
+services:
+  # ------------------------- 中间件 -------------------------
+  mysql:
+    image: mysql:8.0
+    container_name: supply-mysql
+    environment:
+      MYSQL_ROOT_PASSWORD: "123456"
+      MYSQL_DATABASE: supply_chain
+    ports:
+      - "3307:3306"
+    volumes:
+      - mysql_data:/var/lib/mysql
+      - ../SupplyChain/db/schema.sql:/docker-entrypoint-initdb.d/01-schema.sql
+      - ../SupplyChain/db/seed.sql:/docker-entrypoint-initdb.d/02-seed.sql
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-p123456"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  supply-redis:
+    image: redis:7-alpine
+    container_name: supply-redis
+    volumes:
+      - supply_redis_data:/data
+    ports:
+      - "6380:6379"
+
+  rag-pg:
+    image: pgvector/pgvector:pg18
+    container_name: rag-postgres
+    environment:
+      POSTGRES_PASSWORD: rag123
+      POSTGRES_DB: ragdb
+    volumes:
+      # pg18 要求挂到 /var/lib/postgresql，数据落在其 data 子目录（兼容 pg_upgrade）
+      - rag_pg_data:/var/lib/postgresql
+    ports:
+      - "5433:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d ragdb"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  agent-redis:
+    image: redis:latest
+    container_name: agent-redis
+    volumes:
+      - agent_redis_data:/data
+    # 不映射宿主端口：项目3 容器走 compose 内网连 agent-redis:6379，避免与本机 6379 冲突
+
+  # ------------------------- 业务应用 -------------------------
+  # 项目1：Spring Boot 业务系统（订单/库存/商品/物流）
+  supply-app:
+    build: ../SupplyChain
+    container_name: supply-app
+    depends_on:
+      mysql:
+        condition: service_healthy
+      supply-redis:
+        condition: service_started
+    environment:
+      SPRING_DATASOURCE_URL: "jdbc:mysql://mysql:3306/supply_chain?useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=Asia/Shanghai&characterEncoding=utf8"
+      SPRING_DATASOURCE_USERNAME: root
+      SPRING_DATASOURCE_PASSWORD: "123456"
+      SPRING_DATA_REDIS_HOST: supply-redis
+      SPRING_DATA_REDIS_PORT: "6379"
+    ports:
+      - "8080:8080"
+
+  # 项目2：RAG 企业知识库（切块 / 向量化 / TopK 检索）
+  rag-app:
+    build: ../RAG-KnowledgeBase
+    container_name: rag-app
+    depends_on:
+      rag-pg:
+        condition: service_healthy
+    environment:
+      DB_HOST: rag-pg
+      DB_PORT: "5432"
+      DB_NAME: ragdb
+      DB_USER: postgres
+      DB_PASSWORD: rag123
+      REDIS_HOST: supply-redis
+      REDIS_PORT: "6379"
+      REDIS_DB: "0"
+      CHAT_MODEL: qwen3.8-27b
+      EMBEDDING_MODEL: qwen3.7-text-embedding-flash
+      # 上方 environment 覆盖 env_file 里的宿主连接；API Key 由 env_file 注入
+    env_file:
+      - ../RAG-KnowledgeBase/.env
+    ports:
+      - "8000:8000"
+
+  # 项目3：Agent 编排层（本项目）
+  agent-app:
+    build: .
+    container_name: agent-app
+    depends_on:
+      supply-app:
+        condition: service_started
+      rag-app:
+        condition: service_started
+      agent-redis:
+        condition: service_started
+    environment:
+      JAVA_BASE_URL: http://supply-app:8080
+      RAG_BASE_URL: http://rag-app:8000
+      RAG_KB_ID: "27"
+      REDIS_HOST: agent-redis
+      REDIS_PORT: "6379"
+      REDIS_DB: "0"
+      CHAT_MODEL: qwen3.8-27b
+    env_file:
+      - .env
+    ports:
+      - "8010:8010"
+
+volumes:
+  mysql_data:
+  supply_redis_data:
+  rag_pg_data:
+  agent_redis_data:

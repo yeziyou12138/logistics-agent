@@ -1,0 +1,250 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <link rel="icon" href="data:,">
+  <title>AI 物流决策 Agent</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, "Microsoft YaHei", sans-serif;
+      background: #f2f4f7;
+      color: #1f2329;
+    }
+    .chat {
+      max-width: 760px;
+      margin: 0 auto;
+      padding: 24px 16px 120px;
+    }
+    h1 { font-size: 20px; margin-bottom: 4px; }
+    .sub { font-size: 13px; color: #86909c; margin-bottom: 20px; }
+    #messages { display: flex; flex-direction: column; gap: 16px; }
+
+    .msg { display: flex; }
+    .msg.user { justify-content: flex-end; }
+    .bubble {
+      max-width: 78%;
+      padding: 10px 14px;
+      border-radius: 12px;
+      line-height: 1.6;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .msg.user .bubble { background: #2563ff; color: #fff; }
+    .msg.assistant .bubble { background: #fff; border: 1px solid #e5e6eb; }
+
+    .tool-card {
+      background: #f7f8fa;
+      border: 1px dashed #c9cdd4;
+      border-radius: 10px;
+      padding: 10px 12px;
+      font-size: 13px;
+      margin: 6px 0;
+    }
+    .tool-title { font-weight: 600; color: #2563ff; margin-bottom: 6px; }
+    .tool-row { margin-top: 4px; color: #4e5969; }
+    .tool-row .label { color: #86909c; }
+    .tool-obs {
+      margin-top: 4px;
+      background: #fff;
+      border-radius: 6px;
+      padding: 6px 8px;
+      white-space: pre-wrap;
+      word-break: break-word;
+      max-height: 180px;
+      overflow-y: auto;
+    }
+
+    .input-bar {
+      position: fixed;
+      bottom: 0;
+      left: 0;
+      right: 0;
+      background: #fff;
+      border-top: 1px solid #e5e6eb;
+      padding: 12px 16px;
+    }
+    .input-inner {
+      max-width: 760px;
+      margin: 0 auto;
+      display: flex;
+      gap: 10px;
+    }
+    #input {
+      flex: 1;
+      padding: 10px 14px;
+      border: 1px solid #c9cdd4;
+      border-radius: 10px;
+      font-size: 15px;
+      outline: none;
+    }
+    #input:focus { border-color: #2563ff; }
+    #sendBtn {
+      padding: 10px 20px;
+      background: #2563ff;
+      color: #fff;
+      border: none;
+      border-radius: 10px;
+      font-size: 15px;
+      cursor: pointer;
+    }
+    #sendBtn:disabled { background: #94bfff; cursor: not-allowed; }
+  </style>
+</head>
+<body>
+  <div class="chat">
+    <h1>AI 物流决策 Agent</h1>
+    <div class="sub">支持查订单 / 库存 / 物流、风险盘点、企业规则检索；回复流式输出。</div>
+    <div id="messages"></div>
+  </div>
+
+  <div class="input-bar">
+    <div class="input-inner">
+      <input id="input" placeholder="输入问题，例如：哪些在途订单有延期风险？" autocomplete="off">
+      <button id="sendBtn">发送</button>
+    </div>
+  </div>
+
+  <script>
+    // 会话 ID：本地存一份，刷新后保持同一会话记忆
+    let sessionId = localStorage.getItem("agent_session_id");
+    if (!sessionId) {
+      sessionId = "web-" + Math.random().toString(36).slice(2, 10);
+      localStorage.setItem("agent_session_id", sessionId);
+    }
+
+    const messagesEl = document.getElementById("messages");
+    const inputEl = document.getElementById("input");
+    const sendBtn = document.getElementById("sendBtn");
+
+    let sending = false;
+    let assistantEl = null;   // 当前助手气泡，token 往这里追加
+
+    // 新增一条用户消息
+    function addUserMessage(text) {
+      const wrap = document.createElement("div");
+      wrap.className = "msg user";
+      const bubble = document.createElement("div");
+      bubble.className = "bubble";
+      bubble.textContent = text;
+      wrap.appendChild(bubble);
+      messagesEl.appendChild(wrap);
+      scrollBottom();
+    }
+
+    // 懒创建助手气泡（收到第一个 token 时才建）
+    function ensureAssistant() {
+      if (!assistantEl) {
+        const wrap = document.createElement("div");
+        wrap.className = "msg assistant";
+        const bubble = document.createElement("div");
+        bubble.className = "bubble";
+        wrap.appendChild(bubble);
+        messagesEl.appendChild(wrap);
+        assistantEl = bubble;
+      }
+      return assistantEl;
+    }
+
+    // 渲染一步工具调用卡片
+    function addToolStep(step) {
+      const card = document.createElement("div");
+      card.className = "tool-card";
+
+      const title = document.createElement("div");
+      title.className = "tool-title";
+      title.textContent = "🔧 " + step.tool_name;
+
+      const args = document.createElement("div");
+      args.className = "tool-row";
+      args.innerHTML = '<span class="label">参数：</span>';
+      args.appendChild(document.createTextNode(JSON.stringify(step.arguments)));
+
+      const obs = document.createElement("div");
+      obs.className = "tool-row";
+      obs.innerHTML = '<span class="label">返回：</span>';
+      const obsBox = document.createElement("div");
+      obsBox.className = "tool-obs";
+      obsBox.textContent = step.observation;
+      obs.appendChild(obsBox);
+
+      card.appendChild(title);
+      card.appendChild(args);
+      card.appendChild(obs);
+      messagesEl.appendChild(card);
+      scrollBottom();
+    }
+
+    // 事件分发：token / tool / done
+    function handleEvent(ev) {
+      if (ev.type === "token") {
+        const bubble = ensureAssistant();
+        bubble.textContent += ev.content;
+        scrollBottom();
+      } else if (ev.type === "tool") {
+        addToolStep(ev.step);
+      } else if (ev.type === "done") {
+        // 收尾：token 已逐段显示，steps 也在 tool 卡片里展示过了
+        assistantEl = null;
+      }
+    }
+
+    async function send() {
+      const text = inputEl.value.trim();
+      if (!text || sending) return;
+      sending = true;
+      sendBtn.disabled = true;
+      addUserMessage(text);
+      inputEl.value = "";
+      assistantEl = null;
+
+      try {
+        const resp = await fetch("/chat/stream", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ session_id: sessionId, message: text })
+        });
+        if (!resp.ok) throw new Error("HTTP " + resp.status);
+
+        const reader = resp.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = "";
+
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+
+          // SSE 帧以空行分隔
+          const frames = buffer.split("\n\n");
+          buffer = frames.pop();   // 最后一段可能不完整，留到下一轮拼
+
+          for (const frame of frames) {
+            const line = frame.trim();
+            if (line.startsWith("data: ")) {
+              const ev = JSON.parse(line.slice(6));
+              handleEvent(ev);
+            }
+          }
+        }
+      } catch (err) {
+        const bubble = ensureAssistant();
+        bubble.textContent = "出错了：" + err.message;
+      } finally {
+        sending = false;
+        sendBtn.disabled = false;
+      }
+    }
+
+    function scrollBottom() {
+      window.scrollTo({ top: document.body.scrollHeight, behavior: "smooth" });
+    }
+
+    sendBtn.addEventListener("click", send);
+    inputEl.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") send();
+    });
+  </script>
+</body>
+</html>

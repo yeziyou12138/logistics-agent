@@ -10,8 +10,8 @@ CHAT_MODEL = os.getenv("CHAT_MODEL")
 
 # 项目1 Java 业务系统
 JAVA_BASE_URL = os.getenv("JAVA_BASE_URL", "http://localhost:8080")
-JAVA_USERNAME = os.getenv("JAVA_USERNAME", "zhangsan")
-JAVA_PASSWORD = os.getenv("JAVA_PASSWORD", "123456")
+# 用户凭据不再由 Agent 代管：前端登录后拿到项目1签发的 JWT，
+# 每次请求经 Authorization 头透传，工具调用以该用户身份执行（数据权限隔离）
 
 # 项目2 RAG 知识库
 RAG_BASE_URL = os.getenv("RAG_BASE_URL", "http://localhost:8000")

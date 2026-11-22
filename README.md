@@ -54,6 +54,20 @@
 
 ---
 
+## 一·五、数据权限隔离（用户 token 透传）
+
+Agent 不持有服务账号，全链路如下：
+
+1. 前端 `POST /login` → Agent 转发项目1 `/user/login` → 返回**用户自己的 JWT**（Agent 不落盘任何身份）。
+2. 每次 `POST /chat` / `/chat/stream` 带 `Authorization: <用户JWT>`，`agent_service` 把 token 透传给 `http_client.execute_tool`。
+3. `http_client` 用该用户 token 调项目1：`JwtInterceptor` 验签 → `OrderController.listOrders` 按 token 里的 userId 过滤 → `getOrder` / `LogisticsController.getLogistics` 校验归属——**用户 A 查不到用户 B 的订单与物流单**。
+4. token 过期（401）→ 工具返回"登录状态已失效，请重新登录"给模型，不再以服务账号顶替。
+5. `search_knowledge` 无需 token：RAG 语料是企业公开规则，不属于个人数据。
+
+会话记忆按 session_id 存 Redis；前端在换用户登录时重新生成 session_id，避免两人串用同一份对话记忆。
+
+---
+
 ## 二、目录结构
 
 ```

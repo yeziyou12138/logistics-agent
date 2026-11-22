@@ -4,7 +4,6 @@ import time
 import httpx
 
 import config
-from services import auth_service
 
 TIMEOUT = 10.0
 MAX_RETRY = 1
@@ -13,27 +12,16 @@ MAX_RETRY = 1
 _RETRYABLE_EXC = (httpx.ConnectError, httpx.TimeoutException)
 
 
-
-
-def _java_get(path: str, params: dict = None) -> str:
-    """带 token 调项目1 的 GET 接口；遇到 401 先刷新 token 再重试一次。"""
-    headers = {"Authorization": auth_service.get_token()}
+def _java_get(path: str, params: dict = None, token: str = "") -> str:
+    """带用户自己的 token 调项目1 的 GET 接口；token 失效(401)时提示重新登录，而不是以服务账号顶替。"""
     resp = httpx.get(
         f"{config.JAVA_BASE_URL}{path}",
         params=params,
-        headers=headers,
+        headers={"Authorization": token},
         timeout=TIMEOUT,
     )
     if resp.status_code == 401:
-        # token 过期或无效：重新登录，覆盖缓存后重试一次
-        auth_service.refresh_token()
-        headers["Authorization"] = auth_service.get_token()
-        resp = httpx.get(
-            f"{config.JAVA_BASE_URL}{path}",
-            params=params,
-            headers=headers,
-            timeout=TIMEOUT,
-        )
+        return '{"code":0,"msg":"登录状态已失效，请重新登录"}'
     return resp.text
 
 
@@ -46,32 +34,33 @@ def _parse_data(resp_text: str):
         return None, None
 
 
-def _get_order(args: dict) -> str:
+def _get_order(args: dict, token: str) -> str:
     order_no = args.get("orderNo")
     status = args.get("status")
     if order_no:
-        return _java_get(f"/order/{order_no}")
+        return _java_get(f"/order/{order_no}", None, token)
     if status:
-        return _java_get("/order/list", {"status": status})
-    return _java_get("/order/list")
+        return _java_get("/order/list", {"status": status}, token)
+    return _java_get("/order/list", None, token)
 
 
-def _get_stock(args: dict) -> str:
+def _get_stock(args: dict, token: str) -> str:
     product_id = args.get("productId")
-    return _java_get(f"/stock/{product_id}")
+    return _java_get(f"/stock/{product_id}", None, token)
 
 
-def _get_product(args: dict) -> str:
+def _get_product(args: dict, token: str) -> str:
     keyword = args.get("keyword")
-    return _java_get("/product/list", {"name": keyword})
+    return _java_get("/product/list", {"name": keyword}, token)
 
 
-def _get_logistics(args: dict) -> str:
+def _get_logistics(args: dict, token: str) -> str:
     order_no = args.get("orderNo")
-    return _java_get(f"/logistics/{order_no}")
+    return _java_get(f"/logistics/{order_no}", None, token)
 
 
-def _search_knowledge(args: dict) -> str:
+def _search_knowledge(args: dict, token: str = "") -> str:
+    # 项目2 知识库是企业公开规则，不属于个人数据，无需用户 token
     query = args.get("query")
     resp = httpx.post(
         f"{config.RAG_BASE_URL}/knowledge-bases/{config.RAG_KB_ID}/search",
@@ -81,10 +70,10 @@ def _search_knowledge(args: dict) -> str:
     return resp.text
 
 
-def _assess_risk_orders(args: dict) -> str:
+def _assess_risk_orders(args: dict, token: str) -> str:
     """聚合在途订单的物流 + 库存，标出交付风险，返回给模型的清单文本。"""
-    # 1. 拉订单列表；列表接口本身不可用时交给上层兜底
-    code, orders = _parse_data(_java_get("/order/list"))
+    # 1. 拉订单列表（项目1 按 token 只返回当前用户自己的订单）；列表接口本身不可用时交给上层兜底
+    code, orders = _parse_data(_java_get("/order/list", None, token))
     if code != 1 or not orders:
         return "暂无可盘点的在途订单，或业务服务暂不可用。"
 
@@ -103,8 +92,8 @@ def _assess_risk_orders(args: dict) -> str:
 
         # 2. 逐单查物流、库存；单条失败不拖垮整批
         try:
-            _, logistics = _parse_data(_java_get(f"/logistics/{order_no}"))
-            _, stock = _parse_data(_java_get(f"/stock/{product_id}"))
+            _, logistics = _parse_data(_java_get(f"/logistics/{order_no}", None, token))
+            _, stock = _parse_data(_java_get(f"/stock/{product_id}", None, token))
         except Exception:
             risk_rows.append(
                 f"- 订单 {order_no}（商品ID {product_id}，数量 {quantity}）：核查失败，请稍后重试。"
@@ -118,7 +107,6 @@ def _assess_risk_orders(args: dict) -> str:
             tags.append("物流异常")
             reasons.append("物流状态异常或被标记异常")
 
-
         sq = stock.get("quantity") if stock else None
         wt = stock.get("warnThreshold") if stock else None
 
@@ -129,7 +117,6 @@ def _assess_risk_orders(args: dict) -> str:
         if sq is not None and quantity is not None and sq < quantity:
             tags.append("库存不足")
             reasons.append(f"库存余量 {sq} 小于本单数量 {quantity}")
-
 
         # 物流 / 库存的可读描述（有无风险都带上，方便模型组织回答）
         if logistics:
@@ -167,11 +154,12 @@ def _is_retryable(exc: Exception) -> bool:
     """判断这个异常值不值得重试。"""
     return isinstance(exc, _RETRYABLE_EXC)
 
-def _invoke(func, arguments: dict) -> str:
+
+def _invoke(func, arguments: dict, token: str) -> str:
     """带一次重试地调用工具，返回给模型的字符串结果。"""
     for attempt in range(MAX_RETRY + 1):  # 第一次 + 重试 1 次
         try:
-            return func(arguments)
+            return func(arguments, token)
         except Exception as e:
             retryable = _is_retryable(e)
             if retryable and attempt < MAX_RETRY:
@@ -186,7 +174,6 @@ def _invoke(func, arguments: dict) -> str:
     return "业务服务暂时不可用，请稍后再试"
 
 
-
 _DISPATCH = {
     "get_order": _get_order,
     "get_stock": _get_stock,
@@ -197,8 +184,8 @@ _DISPATCH = {
 }
 
 
-def execute_tool(tool_name: str, arguments: dict) -> str:
+def execute_tool(tool_name: str, arguments: dict, token: str) -> str:
     func = _DISPATCH.get(tool_name)
     if func is None:
         return f"未知工具: {tool_name}"
-    return _invoke(func, arguments)
+    return _invoke(func, arguments, token)

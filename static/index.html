@@ -56,6 +56,10 @@
       overflow-y: auto;
     }
 
+    .login-bar { display: flex; gap: 8px; align-items: center; margin: 12px 0; }
+    .login-bar input { flex: 1; padding: 8px 10px; border: 1px solid #e5e6eb; border-radius: 8px; }
+    .login-bar button { padding: 8px 16px; border: none; border-radius: 8px; background: #2563ff; color: #fff; cursor: pointer; }
+
     .input-bar {
       position: fixed;
       bottom: 0;
@@ -96,6 +100,12 @@
   <div class="chat">
     <h1>AI 物流决策 Agent</h1>
     <div class="sub">支持查订单 / 库存 / 物流、风险盘点、企业规则检索；回复流式输出。</div>
+    <div class="login-bar" id="loginBar">
+      <input id="username" placeholder="项目1 用户名" autocomplete="off">
+      <input id="password" type="password" placeholder="密码" autocomplete="off">
+      <button id="loginBtn">登录</button>
+      <span id="loginStatus" class="sub"></span>
+    </div>
     <div id="messages"></div>
   </div>
 
@@ -107,11 +117,41 @@
   </div>
 
   <script>
-    // 会话 ID：本地存一份，刷新后保持同一会话记忆
+    // 用户 token：登录后由项目1签发，随每次 /chat 请求透传（数据权限隔离）
+    let token = sessionStorage.getItem("agent_token") || "";
+
+    // 会话 ID：本地存一份，刷新后保持同一会话记忆；换用户登录时重新生成，避免串会话
     let sessionId = localStorage.getItem("agent_session_id");
     if (!sessionId) {
       sessionId = "web-" + Math.random().toString(36).slice(2, 10);
       localStorage.setItem("agent_session_id", sessionId);
+    }
+
+    async function login() {
+      const u = document.getElementById("username").value.trim();
+      const p = document.getElementById("password").value;
+      const status = document.getElementById("loginStatus");
+      if (!u || !p) { status.textContent = "请输入用户名和密码"; return; }
+      status.textContent = "登录中…";
+      try {
+        const resp = await fetch("/login", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ username: u, password: p })
+        });
+        const obj = await resp.json();
+        if (obj.code === 1) {
+          token = obj.data;
+          sessionStorage.setItem("agent_token", token);
+          sessionId = "web-" + Math.random().toString(36).slice(2, 10);
+          localStorage.setItem("agent_session_id", sessionId);
+          status.textContent = "已登录：" + u;
+        } else {
+          status.textContent = "登录失败：" + (obj.msg || "未知错误");
+        }
+      } catch (err) {
+        status.textContent = "登录失败：" + err.message;
+      }
     }
 
     const messagesEl = document.getElementById("messages");
@@ -202,9 +242,14 @@
       try {
         const resp = await fetch("/chat/stream", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: { "Content-Type": "application/json", "Authorization": token },
           body: JSON.stringify({ session_id: sessionId, message: text })
         });
+        if (resp.status === 401) {
+          token = "";
+          sessionStorage.removeItem("agent_token");
+          throw new Error("登录已失效，请重新登录");
+        }
         if (!resp.ok) throw new Error("HTTP " + resp.status);
 
         const reader = resp.body.getReader();
@@ -242,6 +287,7 @@
     }
 
     sendBtn.addEventListener("click", send);
+    document.getElementById("loginBtn").addEventListener("click", login);
     inputEl.addEventListener("keydown", (e) => {
       if (e.key === "Enter") send();
     });

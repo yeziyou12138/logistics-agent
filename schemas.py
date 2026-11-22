@@ -19,3 +19,9 @@ class ToolStep(BaseModel):
 class ChatResponse(BaseModel):
     reply: str
     steps: List[ToolStep]
+
+
+# 登录请求：凭据由 Agent 转发给项目1，成功后返回用户自己的 JWT
+class LoginRequest(BaseModel):
+    username: str
+    password: str

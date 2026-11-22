@@ -5,7 +5,7 @@ from schemas import ToolStep
 MAX_STEPS = 5  # 最多循环 5 轮，防止模型反复调工具卡死
 
 
-def run(session_id: str, user_message: str):
+def run(session_id: str, user_message: str, user_token: str):
     """
     ReAct 主循环。
     返回: (reply: str, steps: list[ToolStep])
@@ -28,7 +28,7 @@ def run(session_id: str, user_message: str):
             args = call["arguments"]
 
             start = time.perf_counter()
-            observation = http_client.execute_tool(name, args)
+            observation = http_client.execute_tool(name, args, user_token)
             duration_ms = (time.perf_counter() - start) * 1000
             success = not log_service.is_failure(observation)
             log_service.log_tool_call(session_id, name, args, observation, duration_ms, success)
@@ -45,7 +45,7 @@ def run(session_id: str, user_message: str):
     return reply, steps
 
 
-def run_stream(session_id: str, user_message: str):
+def run_stream(session_id: str, user_message: str, user_token: str):
     """
     流式版 ReAct 主循环，逐段 yield 事件 dict：
     {"type": "tool", "step": {...}} / {"type": "token", "content": ...} / {"type": "done", "reply", "steps"}
@@ -80,7 +80,7 @@ def run_stream(session_id: str, user_message: str):
             args = call["arguments"]
 
             start = time.perf_counter()
-            observation = http_client.execute_tool(name, args)
+            observation = http_client.execute_tool(name, args, user_token)
             duration_ms = (time.perf_counter() - start) * 1000
             success = not log_service.is_failure(observation)
             log_service.log_tool_call(session_id, name, args, observation, duration_ms, success)
